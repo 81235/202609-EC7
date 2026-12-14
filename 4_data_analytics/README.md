@@ -377,3 +377,33 @@ the performance of the operational database.
 
 We will learn more about dashboarding using Microsoft Power BI in Module 5
 of the BI Option.
+## PostgreSQL-to-ClickHouse Data Transfer and Validation
+
+### Objective
+Transfer the existing orders dataset from PostgreSQL into a fresh ClickHouse instance for analytical processing and verify that the transferred records are consistent.
+
+### Source and destination
+- **Source:** PostgreSQL 16, database `lab_db`, table `orders`.
+- **Destination:** ClickHouse 24.3, database `default`, table `orders`.
+- **Source records:** 51,497.
+- **Destination records:** 51,497.
+
+### Transfer implementation
+The Python script `transfer_postgres_to_clickhouse.py` transfers records in batches using a PostgreSQL named cursor. It maps `client_fname` to `customer_name`, derives the `is_bulk_order` field from order quantity, converts timestamps from Africa/Lagos to Africa/Nairobi, and labels transferred records as `SNAPSHOT`.
+
+The ClickHouse table uses `ReplacingMergeTree(processed_at)` with `order_id` as its ordering key.
+
+### Validation performed
+1. Queried the PostgreSQL source table and confirmed 51,497 records.
+2. Queried the ClickHouse destination table and confirmed 51,497 records.
+3. Compared five sample records using their order IDs, customer names, items, and quantities.
+4. Confirmed that the sample records matched and that timestamps reflected the expected two-hour timezone conversion.
+
+### Result
+The PostgreSQL and ClickHouse record counts matched, and the five sampled records were consistent across both databases. This validates the transferred dataset at the row-count and sample-record levels.
+
+### Evidence
+Screenshots are stored in `evidence/`:
+- `01_postgresql_source_count.png`
+- `02_clickhouse_destination_count.png`
+- `03_postgres_clickhouse_sample_comparison.png`
