@@ -948,7 +948,6 @@ latency_data %>%
   )
 ```
 
-**Interpretation:** Snapshot records (`operation = 'SNAPSHOT'`) may show higher latency than live inserts because the initial snapshot processes existing records in batches when the Debezium connector starts. Live inserts are subsequent changes captured through the CDC pipeline. The measured latency represents the time difference between `received_at` and `processed_at`. A latency below 5 seconds may indicate responsive processing, although the actual results should be examined before drawing conclusions about pipeline performance.
 
 **Interpretation:** The results show substantial differences between `received_at` and `processed_at` timestamps for both INSERT and SNAPSHOT records. Fufu INSERT has the highest average measured difference at 3,915,282 seconds, while Nyanya SNAPSHOT has the highest maximum difference at 7,792,294 seconds. These unusually large values are likely influenced by historical timestamps in the synthetic dataset and the later transfer of records into ClickHouse. Therefore, the calculation represents the elapsed time between the two stored timestamps, rather than necessarily measuring the actual time taken by Kafka, Debezium, and ClickHouse to process and deliver each event. A more accurate measurement of live CDC pipeline latency would require comparing timestamps recorded at the relevant stages of event capture and processing. Consequently, these results should be interpreted as timestamp differences and not as evidence that the pipeline takes several weeks to process records.
 
