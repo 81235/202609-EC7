@@ -14,7 +14,8 @@
 # 2. The benchmark data generator must have completed (python generate_data.py)
 
 # 3. You should be in the "4_data_analytics" as your working directory
-setwd("./4_data_analytics")
+# Working directory is already set to 4_data_analytics
+getwd()
 # Confirm the working directory you are in:
 getwd()
 

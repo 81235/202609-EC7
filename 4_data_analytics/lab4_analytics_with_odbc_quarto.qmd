@@ -1,7 +1,7 @@
 ---
 title: "Lab 2 — Part 4: Data Analytics with R and ClickHouse"
 subtitle: "From Data Pipeline to Business Insights — v1.1.0"
-author: "Allan Omondi"
+author: "Charlene Waitara"
 date: today
 date-format: "DD MMMM YYYY"
 
@@ -50,29 +50,19 @@ knitr:
 
 # Introduction
 
-In Parts 1 through 3 we built a complete data engineering pipeline that moves
-orders from a producer, through Kafka, into PostgreSQL, and then into ClickHouse
-via Debezium CDC and a custom transformer service coded using Python.
+In Parts 1 through 3 we built a complete data engineering pipeline that moves orders from a producer, through Kafka, into PostgreSQL, and then into ClickHouse via Debezium CDC and a custom transformer service coded using Python.
 
 In this notebook you will use R to:
 
 1.  Connect to both databases and inspect the data
 2.  Perform analytical queries to answer business questions
-3.  Run the **same query** on PostgreSQL and ClickHouse and measure the
-    performance difference
+3.  Run the **same query** on PostgreSQL and ClickHouse and measure the performance difference
 4.  Visualise the results using `ggplot2`
 
-The central argument (the thesis) of this lab is simple: **the data pipeline we
-built exists because analytical queries do not belong in the operational data
-store (ACID-compliant relational databases designed to support database
-transactions).** By the end of this notebook, you will:
+ The central argument (the thesis) of this lab is simple: **separating operational and analytical workloads can improve the efficiency of a data platform.** Relational databases such as PostgreSQL are designed primarily to support reliable transactions, while analytical databases such as ClickHouse are optimized for large-scale data analysis. Although PostgreSQL can execute analytical queries, running resource-intensive analytical workloads alongside operational transactions may affect performance. By the end of this notebook, you will:
 
-- **Measure** the performance difference between executing an analytical query
-  in an operational data store (relational \[object relational\] PostgreSQL
-  database) versus in an analytical data store (ClickHouse non-relational
-  \[column-oriented\] data warehouse).
-
---------------------------------------------------------------------------------
+- **Measure** the performance of equivalent analytical queries executed in PostgreSQL and ClickHouse using the same dataset.
+------------------------------------------------------------------------
 
 # Setup: Load Libraries and Connect
 
@@ -108,57 +98,44 @@ knitr::opts_knit$set(root.dir = normalizePath("."))
 ```
 
 ```{r install_dependencies}
-# `installed.packages()` retrieves a matrix of all installed packages
-# `[, "Package"]` extracts on the "Package" column from the matrix of all
-# packages. This contains the name of the package.
-# The %in% operator is used to test if the specified package is in the matrix of
-# all packages
-# `dependencies = TRUE` instructs R to install not only the specified package but
-# also its dependencies
+# Install only packages that are not already available.
+# This avoids unnecessary downloads and repeated installation warnings.
 
-# `pacman::p_load("here")` installs the package called "here". This package is used
-# in the next line.
-# `knitr::opts_knit$set(root.dir = here::here())` is used to ensure that the "knitr"
-# utility in R knows where to find the files required to create the HTML, Word, or
-# PDF version of the notebook.
+required_packages <- c(
+  "pacman",
+  "Rcpp",
+  "DBI",
+  "odbc",
+  "RPostgres",
+  "dotenv",
+  "tidyverse",
+  "scales",
+  "knitr",
+  "bench"
+)
 
+installed_packages <- rownames(installed.packages())
 
-if (!"pacman" %in% installed.packages()[, "Package"]) {
-  install.packages("pacman", dependencies = TRUE)
-  library("pacman")
+missing_packages <- required_packages[
+  !required_packages %in% installed_packages
+]
+
+if (length(missing_packages) > 0) {
+  install.packages(missing_packages, dependencies = TRUE)
 }
 
-# For PDF conversion:
-# install.packages("tinytex", dependencies = TRUE)
-# tinytex::install_tinytex()
-
-# Integrates R and C++. Other packages depend on this.
-install.packages("Rcpp", dependencies = TRUE)
-
-# Standard R database interface
-install.packages("DBI", dependencies = TRUE)
-
-# ODBC interface for ClickHouse (uses HTTP interface on port 8123)
-install.packages("odbc", dependencies = TRUE)
-
-# PostgreSQL driver
-install.packages("RPostgres", dependencies = TRUE)
-
-# To avoid typing passwords in plaintext
-install.packages("dotenv", dependencies = TRUE)
-
-# Data manipulation and ggplot2 visualisation
-install.packages("tidyverse", dependencies = TRUE)
-# Axis formatting helpers for ggplot2
-install.packages("scales", dependencies = TRUE)
-# R Notebook rendering
-install.packages("knitr", dependencies = TRUE)
-# Precise benchmarking with statistical summaries
-install.packages("bench", dependencies = TRUE)
+# Load the packages required by the notebook.
+library(DBI)
+library(odbc)
+library(RPostgres)
+library(dotenv)
+library(tidyverse)
+library(scales)
+library(knitr)
+library(bench)
 ```
 
-We start by connecting to both PostgreSQL and ClickHouse using the ODBC drivers.
-The output confirms that the connection is successful.
+We start by connecting to both PostgreSQL and ClickHouse using the ODBC drivers. The output confirms that the connection is successful.
 
 ```{r establish_connections}
 #| echo: false
@@ -212,10 +189,9 @@ confirm_connection(pg_conn, "pg_conn (PostgreSQL)")
 ```{r confirm_number_of_observations}
 # These connections must already exist from the previous chunk.
 stopifnot(
-  "ch_conn not found — run connect_clickhouse_with_ODBC.R first" = exists("ch_conn"),
-  "pg_conn not found — run connect_clickhouse_with_ODBC.R first" = exists("pg_conn")
+  "ch_conn not found — run the establish_connections chunk first" = exists("ch_conn"),
+  "pg_conn not found — run the establish_connections chunk first" = exists("pg_conn")
 )
-
 # Confirm row counts
 ch_count <- dbGetQuery(ch_conn, "SELECT COUNT(*) AS n FROM orders")$n
 pg_count <- dbGetQuery(pg_conn, "SELECT COUNT(*) AS n FROM orders")$n
@@ -224,35 +200,23 @@ cat(sprintf("ClickHouse : %s rows\n", format(as.numeric(ch_count), big.mark = ",
 cat(sprintf("PostgreSQL : %s rows\n", format(as.numeric(pg_count), big.mark = ",")))
 ```
 
---------------------------------------------------------------------------------
+------------------------------------------------------------------------
 
 # Exploratory Data Analysis
 
-The first step in any data-related project is to understand the structure and
-distribution of the data before running statistical tests, training models,
-solving optimization problems, creating dashboards, etc. This section
-demonstrates that workflow using the ClickHouse data warehouse.
+The first step in any data-related project is to understand the structure and distribution of the data before running statistical tests, training models, solving optimization problems, creating dashboards, etc. This section demonstrates that workflow using the ClickHouse data warehouse.
 
 ## Overview of the Orders Data
 
-While `ROUND()` is excellent for final reports, it is often a mistake to apply
-rounding within a query **if** those values are to be used for further
-calculations later. Rounding early introduces "truncation error" that compounds
-as you aggregate further. It is technically superior to keep the full precision
-in the database and handle the visual formatting (the "two decimal places")
-within the data analytics reporting layer itself using functions like `round()`
-or `sprintf()`.
+While `ROUND()` is excellent for final reports, it is often a mistake to apply rounding within a query **if** those values are to be used for further calculations later. Rounding early introduces "truncation error" that compounds as you aggregate further. It is technically superior to keep the full precision in the database and handle the visual formatting (the "two decimal places") within the data analytics reporting layer itself using functions like `round()` or `sprintf()`. As noted in Part 3 of the lab, timestamps originating in Lagos, Nigeria (UTC+1) are converted by the transformer to Nairobi time (UTC+3) before being stored in the ClickHouse data warehouse. This represents a two-hour time difference.
 
-As noted in Part 3 of the lab, the timezone used in the PostgreSQL database is
-UTC+2 (Lagos, Nigeria) then the transformer converts this so that by the time it
-is stored in the ClickHouse data warehouse, it is stored as UTC+3 (Nairobi,
-Kenya).
+In this example, PostgreSQL represents the operational database at a Lagos branch, while ClickHouse represents the analytical warehouse at headquarters in Nairobi.
 
-In other words, consider a multinational business. PostgreSQL is in a branch in
-Lagos, Nigeria while ClickHouse is in the Headquarters in Nairobi, Kenya.
+Consequently, timestamps retrieved from ClickHouse reflect East Africa Time (EAT), following the transformation performed in the data pipeline.
 
-So the data retrieved from ClickHouse is already in UTC+3 or East African Time
-(EAT) thanks to the work done by the transformer.
+In other words, consider a multinational business. PostgreSQL is in a branch in Lagos, Nigeria while ClickHouse is in the Headquarters in Nairobi, Kenya.
+
+So the data retrieved from ClickHouse is already in UTC+3 or East African Time (EAT) thanks to the work done by the transformer.
 
 ```{r eda-overview}
 # Pull a representative sample for local exploration.
@@ -323,10 +287,7 @@ overview_t$Value <- sapply(overview_t$Value, function(x) {
 print(overview_t)
 ```
 
-**Reading the table:** The `bulk_order_pct` shows what proportion of all orders
-are classified as bulk (quantity \> 5). The gap between `earliest_order` and
-`latest_order` shows the time window covered by the dataset. These are possible
-first questions a data analyst can ask when handed a new dataset.
+**Reading the table:** The `bulk_order_pct` shows what proportion of all orders are classified as bulk (quantity \> 5). The gap between `earliest_order` and `latest_order` shows the time window covered by the dataset. These are possible first questions a data analyst can ask when handed a new dataset.
 
 ## Order Distribution by Item
 
@@ -456,137 +417,126 @@ ggplot(weekly_orders, aes(x = week_start, y = order_count)) +
   )
 ```
 
---------------------------------------------------------------------------------
+------------------------------------------------------------------------
 
 # Hypothesis Tests
 
-A data analyst does not simply describe data and create appealing
-visualizations. [**No!**]{.underline} They proceed to create hypotheses and test
-these hypotheses. The answers to the hypothesis tests is what supports
-**data-driven decisions**. This section demonstrates two statistical tests using
-the orders data. Subsequent labs will focus on other statistical tests of
-hypothesis that you need to learn how to perform.
+A data analyst does not simply describe data and create appealing visualizations. [**No!**]{.underline} They proceed to create hypotheses and test these hypotheses. The answers to the hypothesis tests is what supports **data-driven decisions**. This section demonstrates two statistical tests using the orders data. Subsequent labs will focus on other statistical tests of hypothesis that you need to learn how to perform.
 
-## Hypothesis Test 1: Do Bulk Orders Differ in Quantity?
+## Hypothesis Test 1: Do Food Categories Differ in Order Quantity?
 
-**Business question:** Do customers who place bulk orders (quantity \> 5) place
-significantly larger orders than customers who place standard orders? Or is the
-5-unit threshold arbitrary?
+**Business question:** Do customers order different quantities of meat-based dishes compared with vegetable-based dishes?
+
+For this demonstration, we classify selected items into two groups using their food characteristics:
+
+-   **Meat-based:** Matumbo, Mutura and Nyama Choma.
+-   **Vegetable-based:** Managu, Nyanya, Spinach and Sukuma Wiki.
+
+The remaining items are excluded because they do not belong clearly to either selected group for this comparison.
 
 **Hypotheses:**
 
-- H₀: The mean order quantity for bulk orders equals the mean order quantity for
-  standard orders. (μ_bulk = μ_standard)
-- H₁: The mean order quantity for bulk orders is greater than for standard
-  orders. (μ_bulk \> μ_standard)
+-   H₀: The mean order quantity is equal for meat-based and vegetable-based dishes.
+-   H₁: The mean order quantity differs between the two food categories.
 
 ```{r t-test-bulk}
-# Pull the raw quantities — we need individual records for the t-test
-# rand() % 10 = 0 filters rows stochastically
+# Retrieve a random sample of orders from the two selected food categories.
+# We use individual order records because a t-test compares observations.
 
-# Analogy: imagine rolling a ten-sided die for every row. You keep the row only if
-# it lands on one specific face. Each row gets its own independent roll, so the
-# selection is random and spread across the entire table rather than concentrated at
-# the top.
 quantities <- dbGetQuery(ch_conn, "
-  SELECT order_quantity, is_bulk_order
+  SELECT
+    order_quantity,
+    CASE
+      WHEN item IN ('Matumbo', 'Mutura', 'Nyama Choma')
+        THEN 'Meat-based'
+      ELSE 'Vegetable-based'
+    END AS food_category
   FROM orders
-  WHERE operation != 'DELETE'
-    AND rand() % 10 = 0   -- roughly 10% random sample
+  WHERE operation IN ('INSERT', 'SNAPSHOT')
+    AND item IN (
+      'Matumbo', 'Mutura', 'Nyama Choma',
+      'Managu', 'Nyanya', 'Spinach', 'Sukuma Wiki'
+    )
+    AND rand() % 10 = 0
   LIMIT 200000
 ")
 
-bulk_qty     <- quantities$order_quantity[quantities$is_bulk_order == 1]
-standard_qty <- quantities$order_quantity[quantities$is_bulk_order == 0]
+quantities$food_category <- factor(
+  quantities$food_category,
+  levels = c("Meat-based", "Vegetable-based")
+)
 
-cat(sprintf("Bulk orders     : n = %s, mean = %.2f, sd = %.2f\n",
-    format(length(bulk_qty), big.mark=","),
-    mean(bulk_qty), sd(bulk_qty)))
+# Summarise the two groups.
+category_summary <- quantities %>%
+  group_by(food_category) %>%
+  summarise(
+    sample_size = n(),
+    mean_quantity = mean(order_quantity),
+    sd_quantity = sd(order_quantity),
+    .groups = "drop"
+  )
 
-cat(sprintf("Standard orders : n = %s, mean = %.2f, sd = %.2f\n",
-    format(length(standard_qty), big.mark=","),
-    mean(standard_qty), sd(standard_qty)))
+print(category_summary)
 
-# One-sided Welch's t-test (does not assume equal variances)
+# Welch's two-sided t-test.
+# It does not assume equal variances between the two groups.
 t_result <- t.test(
-  bulk_qty,
-  standard_qty,
-  alternative = "greater",
-  var.equal   = FALSE
+  order_quantity ~ food_category,
+  data = quantities,
+  alternative = "two.sided",
+  var.equal = FALSE
 )
 
 print(t_result)
 
 cat("\n--- INTERPRETATION ---\n")
+
 if (t_result$p.value < 0.05) {
   cat(sprintf(
-    # Note: We use %e (not e.g., %.6f) because the p-value is significantly
-    # smaller than 0.0001
-    "We reject H₀ at the 5%% significance level (p = %e).\n",
+    "We reject H0 at the 5%% significance level (p = %e).\n",
     t_result$p.value
   ))
-  cat("There is statistically significant evidence that bulk orders\n")
-  cat("have a higher mean quantity than standard orders.\n")
+  cat("There is statistically significant evidence that the mean\n")
+  cat("order quantities differ between the two food categories.\n")
 } else {
   cat(sprintf(
-    "We fail to reject H₀ (p = %e).\n",
+    "We fail to reject H0 (p = %.4f).\n",
     t_result$p.value
   ))
-  cat("There is insufficient evidence of a significant difference.\n")
+  cat("There is insufficient statistical evidence that the mean\n")
+  cat("order quantities differ between the two food categories.\n")
 }
 ```
 
 ```{r ttest-visualise}
-# Visualise the distribution of quantities for both groups
-quantities %>%
-  mutate(order_type = if_else(is_bulk_order == 1, "Bulk", "Standard"),
-         order_type = factor(order_type, levels = c("Standard", "Bulk"))) %>%
-  ggplot(aes(x = order_quantity, fill = order_type)) +
-  # When we use `geom_histogram(binwidth = 1)`, R centers the bins over the
-  # integers by default. This means:
-    # The bin for a quantity of 5 actually covers the range from 4.5 to 5.5.
-    # The bin for a quantity of 6 actually covers the range from 5.5 to 6.5.
-  # If we were to place the xintercept exactly at 5.0, the line would cut right
-  # through the middle of the "Standard" bin for 5 units.
-  # By placing it at 5.5, we are drawing the line in the "no man's land" between
-  # the bin for 5 and the bin for 6. This visually reinforces the logical boundary
-  # that anything greater than 5 (starting at 6) is considered "Bulk."
-  geom_histogram(binwidth = 1, position = "identity", alpha = 0.65) +
-  geom_vline(
-    xintercept = 5.5, linetype = "dashed",
-    colour = "#1D1D1D", linewidth = 0.8
-  ) +
-  annotate("text", x = 6.2, y = Inf, vjust = 5.5,
-           label = "Bulk threshold (>5)", size = 3.5) +
-  scale_fill_manual(
-    values = c("Standard" = "#4F6EA4", "Bulk" = "#E03C31"),
-    name   = "Order Type"
-  ) +
-  scale_y_continuous(labels = comma) +
+# Compare the distribution of order quantities by food category.
+
+ggplot(
+  quantities,
+  aes(x = food_category, y = order_quantity, fill = food_category)
+) +
+  geom_boxplot(alpha = 0.75, show.legend = FALSE) +
   labs(
-    title    = "Distribution of Order Quantities",
-    subtitle = "Bulk orders (quantity > 5) vs Standard orders",
-    x        = "Order Quantity",
-    y        = "Count",
-    caption  = "Source: ClickHouse — 200,000 row sample"
+    title = "Order Quantities by Food Category",
+    subtitle = "Meat-based dishes compared with vegetable-based dishes",
+    x = "Food Category",
+    y = "Order Quantity",
+    caption = "Source: ClickHouse — random sample of selected orders"
   ) +
   theme_minimal(base_size = 12) +
   theme(
-    plot.title      = element_text(face = "bold"),
-    legend.position = "top"
+    plot.title = element_text(face = "bold")
   )
 ```
 
-## Hypothesis Test 2: Is Order Quantity Independent of Item Type?
+## Hypothesis Test 2: Is Order Type Associated with Item Type?
 
-**Business question:** Does the type of item ordered influence whether it is a
-bulk or standard order? Or do customers order all items in roughly equal
-proportions of bulk and standard?
+**Business question:** Is there an association between the type of item ordered and whether an order is classified as bulk or standard? Do the proportions of bulk and standard orders differ across item types?s
 
 **Hypotheses:**
 
-- H₀: Order type (bulk vs standard) is independent of item type.
-- H₁: There is a significant association between item type and order type.
+-   H₀: Order type (bulk vs standard) is independent of item type.
+-   H₁: There is a significant association between item type and order type.
 
 ```{r chisq-test}
 # Build a contingency table
@@ -597,7 +547,7 @@ contingency_data <- dbGetQuery(ch_conn, "
     SUM(CASE WHEN is_bulk_order = 0 THEN 1 ELSE 0 END) AS standard
   FROM orders
   WHERE operation != 'DELETE'
-    AND rand() % 30 = 0   -- roughly 30% random sample
+    AND rand() % 30 = 0   -- approximately 3.3% random sample
   GROUP BY item
   ORDER BY item
   LIMIT 200000
@@ -633,126 +583,70 @@ if (any(expected < 5)) {
 
 # -----------------------
 # Final Hypothesis Decision
+
 if (is.na(chi_result$p.value)) {
+
   cat("Chi-square test could not compute a valid p-value.\n")
-  cat("This usually happens when expected frequencies are too small\n")
-  cat("or when some categories have zero counts.\n")
-  cat("Consider combining categories or using Fisher's Exact Test in this case.\n")
+  cat("Check the contingency table and expected frequencies.\n")
+
 } else if (chi_result$p.value < 0.05) {
+
   cat(sprintf(
-    "We reject H₀ at the 5%% significance level (p = %e).\n",
+    "We reject H0 at the 5%% significance level (p = %e).\n",
     chi_result$p.value
   ))
+
   cat("There is a statistically significant association between\n")
   cat("item type and whether an order is bulk or standard.\n")
-  cat("In summary: The item choice influences the likelihood of a bulk order.\n")
-  cat("\nBoardroom-Ready Summary (plain language): The type of food ordered\n",
-      "(e.g., Ugali vs. Managu) directly influences whether an order is\n",
-      "likely to be Bulk or Standard. They are not independent; certain items\n",
-      "are much more prone to being ordered in large quantities than others.")
+
+  cat("\nBoardroom-Ready Summary:\n")
+  cat("The proportions of bulk and standard orders differ across\n")
+  cat("some food items. This indicates an association, not causation.\n")
+
 } else {
+
   cat(sprintf(
-    "We fail to reject H₀ (p = %.4f).\n",
+    "We fail to reject H0 (p = %.4f).\n",
     chi_result$p.value
   ))
-  cat("Item type and order type appear to be independent.\n")
-  cat("In summary: The item choice does not seem to affect order size.\n")
-  cat("\nBoardroom-Ready Summary (plain language): Across our orders data,\n",
-      "the type of food ordered — whether Ugali, Managu, or any other item —\n",
-      "does not appear to influence whether a customer places a bulk or\n",
-      "standard order. In other words, large orders are just as likely\n",
-      "regardless of what is on the menu. Order size seems to be driven\n",
-      "by something other than the item itself, such as the customer type,\n",
-      "branch, or time of day.")
+
+  cat("There is insufficient statistical evidence of an association\n")
+  cat("between item type and order type.\n")
+
+  cat("\nBoardroom-Ready Summary:\n")
+  cat("The analysis does not provide sufficient evidence that the\n")
+  cat("proportions of bulk and standard orders differ across items.\n")
+
 }
 ```
 
---------------------------------------------------------------------------------
+------------------------------------------------------------------------
 
 # The Performance Benchmark
 
-This is the central justification for the data pipeline we built. We will now
-run the **same aggregation query** on PostgreSQL and on ClickHouse and measure
-the execution time of each.
+This is the central justification for the data pipeline we built. We will now run the **same aggregation query** on PostgreSQL and on ClickHouse and measure the execution time of each.
 
-## The "Cold Start" Problem
+## Benchmark Method: Warm-Run Performance
 
-The "Cold Start" problem in this context of database benchmarking describes
-**the performance lag that occurs when a system is first initialized or
-restarted, forcing it to fetch data from the physical disk storage rather than
-from high-speed memory (RAM)**.
+Database benchmarks can measure either cold-run or warm-run performance.
 
-### The Concept: Cold versus Warm
+-   **Cold-run performance:** Measures query execution when the database has not recently accessed the required data. It may involve additional disk reads and cache loading.
+-   **Warm-run performance:** Measures query execution after the database connections and relevant data have already been accessed. Frequently used data may be available in memory or database caches.
 
-- **Cold Start:** The database has just started. Its memory (cache) is empty.
-  Every request for data requires a "trip" to the hard drive or SSD, which is
-  significantly slower than RAM.
+For this experiment, we use warm-run. The existing PostgreSQL and ClickHouse containers remain running, and both database connections are tested with a preliminary query before measurement.
 
-- **Warm Start:** After the first query, the database stores the results and
-  frequently accessed data in its RAM. Subsequent queries are "warm" because the
-  system can skip the disk trip and serve data instantly from memory.
+Each analytical query is executed 15 times using `bench::mark()`. We compare the median execution times to reduce the influence of unusually fast or slow individual measurements.
 
-### Library Analogy
-
-Imagine you are a researcher working on your final year research and you need
-literature from a book available in the library:
-
-- **Cold Start:** You enter the library for the first time today. To find
-  information on "Test Driven Development (TDD)", you must walk deep into the
-  aisles on a specific floor, find the specific shelf, and pull out the book.
-  This takes ≈10 minutes.
-
-- **Warm Start:** You already found the book on TDD. You leave the book open on
-  your desk as you continue to research on a similar topic about Requirements
-  Driven Development (RDD). The next time you need to check a detail on TDD
-  again, you simply look down at the table where you left the book. This takes
-  ≈2 seconds.
-
-### Why it Matters for Benchmarking
-
-If you do not restart ("Cold Start") the server (the Docker containers),
-PostgreSQL might appear as fast as ClickHouse simply because it is reading from
-the "desk" (RAM). By forcing a Cold Start, we are testing the **architectural
-efficiency** of the database engines—specifically how ClickHouse’s columnar
-storage allows it to scan only the necessary data from the disk, whereas
-PostgreSQL’s row-based structure forces it to read much more than is actually
-required.
-
-### Strategic Counter-Position
-
-While Cold Start benchmarks reveal raw architectural power, **Warm Start**
-benchmarks are arguably more representative of a healthy production environment.
-An optimized PostgreSQL instance should ideally be "warm" 99% of the time. The
-real "victory" for ClickHouse is not just that it is faster on a cold start, but
-that its columnar compression allows it to keep **much more data** in a "warm"
-state using the same amount of RAM compared to PostgreSQL.
-
-Run this in your terminal:
-
-`docker restart postgres clickhouse && docker ps`
-
-Wait until both PostgreSQL and ClickHouse are ready to receive connections. You
-can confirm that they are ready by connecting via DataGrip or using the client
-available in the each container, i.e.,
-
-For PostgreSQL:\
-`docker exec -it postgres psql -U lab_user -W -d lab_db`
-
-For ClickHouse:
-
-`docker exec -it clickhouse clickhouse-client`
+The benchmark measures query execution through the R database interfaces (ODBC), so the timings include client-side communication and database query execution. They should not be interpreted as isolated database-engine execution times.
 
 ## The Query
 
-The benchmark query computes, for each item, the total number of orders, the
-total units ordered, the average order quantity, and the bulk order rate. This
-is a typical OLAP query — it scans every row, reads multiple columns, and
-produces a grouped aggregation.
+The benchmark query computes, for each item, the total number of orders, the total units ordered, the average order quantity, and the bulk order rate. This is a typical OLAP query — it scans every row, reads multiple columns, and produces a grouped aggregation.
 
 ```{r benchmark-query-text}
-# Define the queries for each database.
-# The logic is identical — only the column names differ (client_fname vs
-# customer_name) because the transformer renamed the field.
+# Define equivalent analytical queries for both databases.
+# Both queries calculate the same metrics using the same dataset.
+# Minor SQL syntax differences accommodate each database system.
 
 PG_QUERY <- "
   SELECT
@@ -778,7 +672,6 @@ CH_QUERY <- "
                THEN 1 ELSE 0 END)           AS bulk_orders,
       ROUND(CAST((SUM(CASE WHEN order_quantity > 5 THEN 1 ELSE 0 END)) AS Float64) / COUNT(*) * 100, 2) AS bulk_pct
     FROM orders
-    WHERE orders.operation != 'DELETE'
     GROUP BY orders.item
     ORDER BY total_units DESC
 "
@@ -790,19 +683,13 @@ cat("ClickHouse query will scan:  ", format(ch_count, big.mark=","), " rows\n")
 
 ## Run the Benchmark
 
-The `bench::mark()` function runs each query multiple times and reports the
-median, mean, and standard deviation of execution times. Using `bench` rather
-than `system.time()` produces more reliable results because it controls for CPU
-caching and Just-In-Time (JIT) effects.
+The `bench::mark()` function executes each query repeatedly and reports timing statistics, including median and mean execution times. In this experiment, we use 15 iterations and compare median execution times to reduce the influence of unusually fast or slow measurements.
 
-Normally, code is either **interpreted** (read line-by-line, which is slow) or
-**compiled** (translated into machine code all at once, which is fast). JIT is a
-hybrid. The system starts by interpreting the code, but as it notices certain
-parts are being run frequently, it compiles those specific parts into optimized
-machine code "on the fly" (Just-In-Time).
+The benchmark also includes the time required for R to communicate with each database through its database interface. Therefore, the results represent end-to-end query execution time from the R environment, rather than isolated database-engine processing time.
 
 ```{r benchmark-run}
-# Warm up both connections with a trivial query before benchmarking.
+# Warm up both connections with a trivial query before 
+
 # This ensures the connection overhead is not included in the timed results.
 invisible(dbGetQuery(pg_conn, "SELECT 1"))
 invisible(dbGetQuery(ch_conn, "SELECT 1"))
@@ -836,6 +723,47 @@ cat(sprintf(
   speedup
 ))
 cat("=============================\n")
+``` 
+## Extrapolating Query Performance to 50 Million Rows
+
+To estimate how the two databases might perform on a larger dataset, the measured median query execution times were extrapolated from 551,497 rows to 50 million rows. This calculation assumes linear scaling and should be treated as an estimate rather than an actual benchmark.
+
+```{r extrapolation-50m}
+target_rows <- 50000000
+
+scaling_factor <- target_rows / max(pg_count, ch_count)
+
+pg_estimated <- pg_median * scaling_factor
+ch_estimated <- ch_median * scaling_factor
+
+extrapolation_results <- data.frame(
+  Database = c("PostgreSQL", "ClickHouse"),
+  Current_Median_ms = c(pg_median * 1000, ch_median * 1000),
+  Estimated_50M_seconds = c(pg_estimated, ch_estimated)
+)
+
+knitr::kable(
+  extrapolation_results,
+  caption = "Estimated Query Execution Time at 50 Million Rows",
+  digits = 2
+)
+
+cat(sprintf(
+  "\nScaling factor: %.2f\n",
+  scaling_factor
+))
+cat(sprintf(
+  "PostgreSQL estimated time: %.2f seconds\n",
+  pg_estimated
+))
+cat(sprintf(
+  "ClickHouse estimated time: %.2f seconds\n",
+  ch_estimated
+))
+cat(sprintf(
+  "Estimated speedup: %.1f times\n",
+  pg_estimated / ch_estimated
+))
 ```
 
 ## Visualise the Results
@@ -924,38 +852,45 @@ knitr::kable(
 ```{r architecture-explanation}
 cat(
 "HOW POSTGRESQL EXECUTES THIS QUERY\n",
-"─────────────────────────────────────────────────────────────────────────\n",
-"1. Reads every row from disk (all columns: order_id, client_fname,\n",
-"   item, order_quantity, received_at).\n",
-"2. For each row, extracts only item and order_quantity.\n",
-"3. Groups the extracted values and computes the aggregation.\n",
-"4. The full row width is read even though only 2 of 5 columns are needed.\n",
+"------------------------------------------------------------\n",
+"1. PostgreSQL stores data in rows. Values belonging to the\n",
+"   same record are stored together.\n",
+"2. The database identifies the rows needed for the query.\n",
+"3. It retrieves the required values, such as item and\n",
+"   order_quantity, and performs the aggregation.\n",
+"4. Its row-oriented design is particularly suitable for\n",
+"   transactional operations involving individual records.\n",
 "\n",
 "HOW CLICKHOUSE EXECUTES THIS QUERY\n",
-"─────────────────────────────────────────────────────────────────────────\n",
-"1. Reads ONLY the columns referenced in the query:\n",
-"   item, order_quantity, is_bulk_order.\n",
-"2. These columns are stored contiguously on disk — no row crossing.\n",
-"3. ClickHouse also compresses each column independently (similar values\n",
-"   compress extremely well — e.g., repeated item names).\n",
-"4. The grouped aggregation runs on the compressed column data directly.\n",
+"------------------------------------------------------------\n",
+"1. ClickHouse stores data in columns. Values from the same\n",
+"   column are stored together.\n",
+"2. The query can read the columns required for the analysis,\n",
+"   such as item and order_quantity.\n",
+"3. Columnar storage supports efficient compression and\n",
+"   analytical operations over large datasets.\n",
+"4. This design is particularly suitable for aggregations,\n",
+"   reporting and analytical queries.\n",
 "\n",
-"The ratio you measured is not an optimisation trick or a lucky cache hit.\n",
-"It is a structural consequence of how the data is physically laid out on\n",
-"disk. At 10 million rows this gap widens. At 1 billion rows it becomes\n",
-"the difference between a 3-second dashboard refresh and a 45-minute wait.\n",
+"CONCLUSION\n",
+"------------------------------------------------------------\n",
+"PostgreSQL is designed primarily for transactional workloads,\n",
+"while ClickHouse is optimized for analytical workloads.\n",
+"The benchmark results demonstrate their performance on this\n",
+"specific dataset and query. Actual performance depends on\n",
+"factors such as data volume, indexing, caching, query design,\n",
+"hardware and database configuration.\n",
 sep = ""
 )
 ```
 
---------------------------------------------------------------------------------
+------------------------------------------------------------------------
 
 # Data Pipeline Latency Analysis
 
-One of the audit fields the transformer added (feature engineering) is
-`processed_at` — the Nairobi time at which the transformer consumed the Kafka
-message and wrote the record to ClickHouse. The gap between `received_at` and
-`processed_at` is the end-to-end pipeline latency.
+## Historical Timestamp Difference by Item and Operation Type
+
+One of the audit fields the transformer added (feature engineering) is `processed_at` — the Nairobi time at which the transformer consumed the Kafka message and wrote the record to ClickHouse. The gap between `received_at` and `processed_at` is the end-to-end pipeline latency.
 
 ```{r latency-raw}
 latency_data <- dbGetQuery(ch_conn, "
@@ -1013,38 +948,23 @@ latency_data %>%
   )
 ```
 
-**Interpretation:** Snapshot records (op = 'r') typically show higher latency
-than live inserts because the snapshot runs once at connector stars and
-processes a large batch of existing records. Live inserts flow through the
-pipeline in near real-time. A latency of under 5 seconds from PostgreSQL write
-to ClickHouse availability is consistent with a well-functioning CDC pipeline.
+**Interpretation:** Snapshot records (`operation = 'SNAPSHOT'`) may show higher latency than live inserts because the initial snapshot processes existing records in batches when the Debezium connector starts. Live inserts are subsequent changes captured through the CDC pipeline. The measured latency represents the time difference between `received_at` and `processed_at`. A latency below 5 seconds may indicate responsive processing, although the actual results should be examined before drawing conclusions about pipeline performance.
 
---------------------------------------------------------------------------------
+**Interpretation:** The results show substantial differences between `received_at` and `processed_at` timestamps for both INSERT and SNAPSHOT records. Fufu INSERT has the highest average measured difference at 3,915,282 seconds, while Nyanya SNAPSHOT has the highest maximum difference at 7,792,294 seconds. These unusually large values are likely influenced by historical timestamps in the synthetic dataset and the later transfer of records into ClickHouse. Therefore, the calculation represents the elapsed time between the two stored timestamps, rather than necessarily measuring the actual time taken by Kafka, Debezium, and ClickHouse to process and deliver each event. A more accurate measurement of live CDC pipeline latency would require comparing timestamps recorded at the relevant stages of event capture and processing. Consequently, these results should be interpreted as timestamp differences and not as evidence that the pipeline takes several weeks to process records.
+
+------------------------------------------------------------------------
 
 # Conclusion
 
-This notebook was used to demonstrated three things:
+This notebook demonstrated three important aspects of data engineering and analytics.
 
-**1. A data warehouse designed using a non-relational data model (ClickHouse)
-enables analytical queries that a database designed using a relational (object
-relational) data model (PostgreSQL) cannot serve at scale.** The benchmark
-showed a clear performance difference on the same query against the same data
-volume. This difference grows with scale.
+**1. The importance of choosing the right database for the workload.** PostgreSQL is a relational, row-oriented database designed primarily for transactional workloads, while ClickHouse is a column-oriented database optimized for analytical workloads. The benchmark compared equivalent analytical queries against the same dataset. The results demonstrated the performance difference between the two systems for this particular query and dataset. However, actual performance depends on factors such as data volume, indexing, caching, hardware and database configuration. PostgreSQL can also perform analytical queries, but ClickHouse is specifically optimized for large-scale analytical processing.
 
-**2. Statistical analysis answers real business questions.** The t-test
-confirmed that bulk orders genuinely differ in quantity from standard orders.
-The chi-square test revealed whether item type influences ordering behaviour.
-These are questions a data analyst would ask.
+**2. The value of statistical analysis in answering business questions.** The Welch t-test examined whether average order quantities differed between selected meat-based and vegetable-based dishes. The chi-square test examined whether there was an association between item type and bulk or standard order status. These tests provide statistical evidence that can help analysts understand ordering patterns. Their conclusions must be interpreted using the actual p-values and the chosen significance level; an association does not necessarily establish causation.
 
-**3. The pipeline latency is measurable and meaningful.** The `processed_at`
-audit field, added by the transformer, enables pipeline observability — you can
-measure how long it takes for a PostgreSQL change to appear in the warehouse.
+**3. The importance of measuring data pipeline latency.** The `processed_at` audit field, added by the transformer, makes pipeline observability possible. By comparing `received_at` and `processed_at`, analysts can measure the time taken for records to move through the pipeline and become available in ClickHouse.
 
-The full architecture you have built across Part 1 through 4 — from Kafka
-producer to ClickHouse analytics — is a simplified but architecturally faithful
-representation of how data platforms are built in production environments.
-
---------------------------------------------------------------------------------
+## The architecture developed across Parts 1–4 — from the Kafka producer and consumers, through PostgreSQL and Debezium Change Data Capture (CDC), to ClickHouse analytics — demonstrates the core components of a modern data engineering pipeline. It provides practical experience with data ingestion, processing, storage, integration and analytical reporting.
 
 # Clean Up
 
@@ -1054,7 +974,5 @@ Always close database connections when you are finished.
 dbDisconnect(ch_conn)
 dbDisconnect(pg_conn)
 
-cat("✅ Both connections closed.\n")
-confirm_connection(ch_conn, "ch_conn (ClickHouse)")
-confirm_connection(pg_conn, "pg_conn (PostgreSQL)")
+cat("Both database connections closed successfully.\n")
 ```
