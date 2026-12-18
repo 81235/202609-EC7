@@ -5,7 +5,7 @@
 **Submission:** Completed independently  
 **GitHub Repository:** [https://github.com/81235/202609-EC7](https://github.com/81235/202609-EC7)  
 **Working Branch:** `main`
-
+**Evidence:** [EC7 — Lab Submission](4_data_analytics/evidence/)
 ---
 
 ## 1. Introduction
@@ -141,7 +141,7 @@ I configured database connections using:
 
 - DBI
 - odbc
-- RPostgres
+- RPostgrese
 - ClickHouse ODBC Driver
 - PostgreSQL ODBC Driver
 
@@ -327,7 +327,7 @@ I used the main branch throughout the project and did not maintain a separate de
 
 ## 8. Individual Video Demonstration
 
-**Video link:** [Charlene's EC7 Presentation](https://screenrec.com/share/SAJ5UD0q1Q)
+**Video link:** [Charlene's EC7 Presentation](https://screenrec.com/share/SAJ5UD0q1Q) AND [Data Capture/ClickHouse](https://screenrec.com/share/GSKCcTNMHk)
 
 Allan Gesora link: https://youtu.be/5M5gUKmJ4v0?si=xUSG0ooQI89qkcEJ
 
@@ -340,9 +340,193 @@ The completed individual video demonstration explains the pipeline and the work 
  The role of the three Kafka brokers in resilience.
  R connecting to the databases using ODBC and being used for analysis.
 
-The video was prepared in accordance with the lecturer's five-minute limit. The Power BI dashboard is treated as a separate deliverable to be submitted later.
 
-## 9. Conclusion
+
+# 9. EC7 — Data Engineering and Data Analytics Exercises
+
+## Part 1: Data Engineering
+
+### 1. Add an `item_category` field to the transformer
+
+
+The transformer needs to classify each order into one of two categories:
+
+- Meat-Based Dishes
+- Vegetable-Based Dishes
+
+The classification should be based on the `item` field. The transformer must then be rebuilt and the new field verified in ClickHouse.
+
+This task remains outstanding.
+
+### 2. Identify the item with the highest total quantity ordered
+
+**SQL query:**
+
+```sql
+SELECT
+    item,
+    SUM(order_quantity) AS total_quantity
+FROM orders
+WHERE operation != 'DELETE'
+GROUP BY item
+ORDER BY total_quantity DESC
+LIMIT 1;
+```
+
+**Result:**
+
+- Item: Matoke
+- Total quantity ordered: 344,209
+
+**Answer:**
+
+Matoke had the highest total quantity ordered, with 344,209 units. This was determined by grouping the orders by item, calculating the sum of the order quantities, and sorting the results in descending order. DELETE operations were excluded to avoid counting deleted records.
+
+### 3. Measure pipeline latency
+
+The pipeline latency is the time difference between when an order is received in PostgreSQL and when it is processed in ClickHouse.
+
+The calculation is:
+
+```sql
+dateDiff('second', received_at, processed_at)
+```
+
+**Important observation:**
+
+The dataset contains historical or synthetic `received_at` timestamps, while `processed_at` reflects later processing dates. Therefore, the large differences observed in the existing dataset do not represent actual real-time Kafka/Debezium processing latency.
+
+**Answer:**
+
+Pipeline latency measures the time taken for a database change to travel through Debezium, Kafka and the transformer before being stored in ClickHouse. The timestamps in the existing dataset cannot provide a reliable measurement of live pipeline latency because the source timestamps are historical. A valid live measurement would require inserting a new PostgreSQL record and comparing its source timestamp with its ClickHouse processing timestamp.
+
+### 4. Inspect the PostgreSQL replication slot
+
+The following command was executed:
+
+```bash
+docker exec de-postgres psql -U lab_user -d lab_db \
+  -c "SELECT slot_name, plugin, active, restart_lsn FROM pg_replication_slots;"
+```
+
+**Observed result:**
+
+| Field | Result |
+|---|---|
+| Slot name | debezium_slot |
+| Plugin | pgoutput |
+| Active | true |
+| Restart LSN | 0/C57DDC8 |
+
+**Answer:**
+
+The PostgreSQL replication slot `debezium_slot` uses the `pgoutput` plugin and is active, indicating that Debezium is connected and consuming changes.
+
+If the Debezium connector stops, the replication slot may become inactive while retaining the WAL records needed for replication. If it remains inactive for an extended period, PostgreSQL WAL files can accumulate and consume disk space. This may eventually fill the server's storage.
+
+Replication slots should therefore be monitored, and unused slots should only be removed after confirming that they are no longer required.
+
+### 5. Test Kafka broker failure and recovery
+
+**Test performed:**
+
+1. Verified that Kafka brokers 1, 2 and 3 and Kafka Connect were healthy.
+2. Stopped broker 3 using `docker stop de-kafka3`.
+3. Verified that brokers 1 and 2 and Kafka Connect remained running. [📸 Screenshot 12 — Kafka Broker 3 Stopped](4_data_analytics/evidence/12_kafka3_stopped_brokers_healthy.PNG)
+4. Checked the Debezium connector status.
+5. Confirmed that the connector and its task both reported `RUNNING`.
+6. Restarted broker 3.
+7. Verified that all three brokers returned to a healthy state. [📸 Screenshot 13 — Kafka Broker 3 Restored](4_data_analytics/evidence/13_kafka3_restored.PNG)
+
+**Answer:**
+
+I stopped Kafka broker 3 while the pipeline was running. Brokers 1 and 2 and Kafka Connect remained operational. I checked the Debezium source connector and confirmed that both the connector and its task remained in the RUNNING state. I then restarted broker 3 and verified that all three brokers returned to a healthy state.
+
+This demonstrated the cluster's recovery from a broker interruption and the continued availability of the source connector. However, the connector status alone does not prove that all producers and consumers continued processing messages without interruption.
+
+
+---
+
+## Part 2: Data Analytics
+
+### 1. Calculate average pipeline latency for each item
+
+The average latency can be calculated in ClickHouse using:
+
+```sql
+SELECT
+    item,
+    AVG(dateDiff('second', received_at, processed_at))
+        AS average_latency_seconds
+FROM orders
+WHERE operation != 'DELETE'
+  AND processed_at > received_at
+GROUP BY item
+ORDER BY average_latency_seconds DESC;
+```
+
+**Explanation:**
+
+The query calculates the time difference between `received_at` and `processed_at` for each record, groups the results by item, and calculates the average latency for each item.
+
+**Which item has the highest average latency?**
+
+This requires the actual query output and has not yet been verified.
+
+**Possible explanations for differences:**
+
+Differences in average processing time may result from when records entered the pipeline, processing workload, message volume, and historical source timestamps. In this dataset, historical timestamps make it inappropriate to interpret the calculated differences as actual live processing latency.
+
+### 2. Extrapolate query performance to 50 million rows
+
+**Benchmark results previously obtained:**
+
+| Database | Median query time |
+|---|---:|
+| PostgreSQL | 174 ms |
+| ClickHouse | 51.1 ms |
+
+ClickHouse was approximately 3.4 times faster than PostgreSQL in the benchmark.
+
+**Calculation for PostgreSQL:**
+
+Assuming a 500,000-row query takes 174 milliseconds:
+
+\[
+\frac{50,000,000}{500,000}=100
+\]
+
+\[
+174 \times 100 = 17,400\text{ ms}
+\]
+
+\[
+=17.4\text{ seconds}
+\]
+
+**Answer:**
+
+If PostgreSQL takes 174 milliseconds to process a query involving 500,000 rows, a simple linear extrapolation estimates approximately 17.4 seconds for 50 million rows.
+
+PostgreSQL can handle large datasets, but performance depends on indexing, hardware, query complexity, memory, and database configuration. For large-scale analytical workloads involving extensive scans and aggregations, ClickHouse may be more suitable because it is designed for analytical processing.
+
+The estimate is theoretical and assumes that performance scales linearly; actual execution time may differ.
+
+![Screenshot 11 — 50 Million Row Extrapolation](4_data_analytics/evidence/11_50_million_row_performance_extrapolation.png)
+---
+
+## Overall Conclusion
+
+The exercises demonstrate the integration of PostgreSQL, Debezium, Kafka and ClickHouse in a data engineering pipeline, alongside analytical querying and performance benchmarking.
+
+The replication slot inspection confirmed that Debezium was actively connected. The Kafka broker test demonstrated that the source connector remained operational during a broker interruption and that the stopped broker could be restored.
+
+The analytical query identified Matoke as the item with the highest total quantity ordered, at 344,209 units. The database benchmark showed that ClickHouse was approximately 3.4 times faster than PostgreSQL for the tested analytical workload.
+
+Two tasks still require completion or additional evidence: implementing and verifying the `item_category` transformer field, and obtaining actual latency query results. Historical timestamp differences should not be presented as genuine live pipeline latency.
+
+
+## 10. Conclusion
 
 Completing this project gave me practical experience in building a data pipeline from an operational database through a change-data-capture and streaming architecture into an analytical database.
 
